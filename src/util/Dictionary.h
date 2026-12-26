@@ -64,7 +64,7 @@ class DictEntryList {
 // draws a line that starts with it in bold.
 inline constexpr char DICTIONARY_PLAIN_HEADWORD_MARKER = '\x01';
 
-// Slim StarDict reader: exact-match lookup with a synonym and mini stemming
+// Slim StarDict reader: exact-match and synonym lookup with a mini stemming
 // fallback.
 //
 // Expects /dictionaries/<folder>/<stem>.idx (uncompressed) plus <stem>.dict or
@@ -122,9 +122,9 @@ class Dictionary {
   // can fail the build (a failed .syn pass just disables synonyms).
   bool buildIndex(void (*yieldFn)(void*) = nullptr, void* ctx = nullptr, IndexResult* outResult = nullptr);
 
-  // Clean the word, look it up, and on a miss retry dictionary-authored
-  // synonyms then mini stem variants (-'s/-s/-es/-ies/-ed/-ing). When several
-  // .syn records resolve to distinct headwords, their definitions are combined
+  // Clean the word, look it up with its dictionary-authored synonyms, and on a
+  // miss retry mini stem variants (-'s/-s/-es/-ies/-ed/-ing). When several
+  // entries match, direct ones come first and their definitions are combined
   // in dictionary order and capped at MAX_DEFINITION_BYTES. Each headword is
   // labelled: <h2> in the HTML path, DICTIONARY_PLAIN_HEADWORD_MARKER in the
   // plain-text path, which draws the marked line in bold. Returns true on a
@@ -168,8 +168,7 @@ class Dictionary {
   // ~10 SD opens and ~10 std::string path temporaries per word, churning the
   // same heap whose fragmentation makes lookups fail mid-session. Opened once
   // per lookup instead, with the paths built via buildPath(). The .syn / .sidx
-  // handles are opened lazily by locateSynonym() — only an exact miss consults
-  // them, so a hit never pays for two extra SD opens.
+  // handles are opened lazily by locateSynonyms().
   struct LookupSession {
     HalFile idx;
     HalFile qidx;

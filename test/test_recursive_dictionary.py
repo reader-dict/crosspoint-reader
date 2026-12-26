@@ -544,7 +544,7 @@ int main() {
 dictionary_source = (ROOT / "src/util/Dictionary.cpp").read_text()
 lookup_methods = "\n".join(block(dictionary_source, name) for name in (
     "std::string Dictionary::cleanWord", "void Dictionary::stemVariants",
-    "std::string Dictionary::lowerCased", "bool Dictionary::lookup"
+    "std::string Dictionary::lowerCased", "bool Dictionary::lookup", "bool DictEntryList::appendUnique"
 ))
 lookup_harness = r'''
 #include <algorithm>
@@ -552,15 +552,18 @@ lookup_harness = r'''
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <CjkBreaks.h>
+#include <Memory.h>
 #include <Utf8.h>
 #define LOG_ERR(...) ((void)0)
 #define LOG_INF(...) ((void)0)
 constexpr size_t DEFINITION_HEAP_HEADROOM_BYTES = 8192;
+constexpr size_t SYNONYM_TEXT_LIMIT_BYTES = 16 * 1024;
 struct HalMemory {
   struct Heap { size_t freeBytes, largestBlockBytes; };
   static inline Heap heap{65536, 65536};
@@ -568,7 +571,8 @@ struct HalMemory {
 };
 bool isWordByte(unsigned char c) { return c >= 0x80 || std::isalnum(c) != 0; }
 struct EspStub {
-  size_t getMaxAllocHeap() { return 1024 * 1024; }
+  size_t maxAllocHeap = 1024 * 1024;
+  size_t getMaxAllocHeap() { return maxAllocHeap; }
 };
 EspStub ESP;
 struct TxtToHtml {
@@ -580,6 +584,16 @@ class Dictionary {
  public:
   enum class LookupResult { Found, NotFound, LowMemory, Decompress, ReadError };
   struct LookupSession {};
+  // A definition is `size` times the first letter of its headword.
+  using Entries = std::map<std::string, std::vector<std::pair<const char*, uint32_t>>>;
+  Entries index, synonyms;
+  static void append(const Entries& entries, const char* word, DictEntryList& out) {
+    const auto found = entries.find(word);
+    if (found == entries.end()) return;
+    for (const auto& [headword, size] : found->second) {
+      out.appendUnique(headword, {static_cast<uint32_t>(headword[0]), size, true});
+    }
+  }
   static constexpr uint32_t MAX_DEFINITION_BYTES = 64 * 1024;
   bool hasSyn = false;
   bool htmlDefinitions = false;
@@ -588,16 +602,22 @@ class Dictionary {
   std::unique_ptr<DictEntryList> entryList = std::make_unique<DictEntryList>();
   bool isOpen() const { return true; }
   bool openSession(LookupSession&) { return true; }
-  void locateAll(LookupSession&, const char* word, DictEntryList&, bool* readError) {
+  void locateAll(LookupSession&, const char* word, DictEntryList& out, bool* readError) {
     ++searches;
+    append(index, word, out);
     searchedWord = word;
     if (readError) *readError = false;
   }
-  bool locateSynonyms(LookupSession&, const char*, DictEntryList&, bool*) {
+  bool locateSynonyms(LookupSession&, const char* word, DictEntryList& out, bool*) {
     ++searches;
-    return false;
+    append(synonyms, word, out);
+    return !out.empty();
   }
-  bool readDefinition(DictLocation, std::string&, LookupResult*, bool = false, bool* = nullptr) { return false; }
+  bool readDefinition(DictLocation location, std::string& out, LookupResult*, bool append = false, bool* = nullptr) {
+    if (!append) out.clear();
+    out.append(location.size, static_cast<char>(location.offset));
+    return true;
+  }
   static std::string cleanWord(const char*);
   static void stemVariants(const std::string&, std::vector<std::string>&);
   static std::string lowerCased(const std::string&);
@@ -667,6 +687,39 @@ int main() {
     assert(!dictionary.lookup(phrase.c_str(), definition, headword, &result));
     assert(result == Dictionary::LookupResult::NotFound && dictionary.searches > 1);
   }
+
+  // Synonym entries follow an index hit, also after the lowercase retry.
+  dictionary.hasSyn = dictionary.htmlDefinitions = true;
+  dictionary.index = {{"goes", {{"Goes", 2}}}, {"été", {{"summer", 1}}}, {"husk", {{"husk", 3}}}, {"to", {{"to", 1}}}};
+  dictionary.synonyms = {{"goes", {{"move", 3}}}, {"été", {{"be", 1}}}, {"oxen", {{"ox", 2}}},
+                         {"to", {{"take", 16 * 1024}, {"up", 2}}}};
+  auto result = Dictionary::LookupResult::NotFound;
+  assert(dictionary.lookup("goes", definition, headword, &result));
+  assert(definition == "<h2>Goes</h2>GG<h2>move</h2>mmm" && headword == "Goes");
+  assert(dictionary.lookup("Été", definition, headword, &result));
+  assert(definition == "<h2>summer</h2>s<h2>be</h2>b" && headword == "summer");
+  // A single index hit keeps no label, and a synonym-only match keeps the word looked up as its title.
+  assert(dictionary.lookup("husk", definition, headword, &result));
+  assert(definition == "hhh" && headword == "husk");
+  assert(dictionary.lookup("oxen", definition, headword, &result));
+  assert(definition == "<h2>ox</h2>oo" && headword == "oxen");
+  // Synonym entries that are too large or do not fit in memory never hide the index entry.
+  assert(dictionary.lookup("to", definition, headword, &result));
+  assert(definition == "<h2>to</h2>t<h2>up</h2>uu");
+  dictionary.index["to"] = {{"to", 70 * 1024}};
+  assert(dictionary.lookup("to", definition, headword, &result));
+  assert(definition == std::string(70 * 1024, 't'));
+  const std::string longHeadword(300, 'm');
+  dictionary.synonyms["goes"] = {{longHeadword.c_str(), 3}};
+  HalMemory::heap = {8470, 8470};
+  assert(dictionary.lookup("goes", definition, headword, &result));
+  assert(definition == "GG" && headword == "Goes");
+  HalMemory::heap = {65536, 65536};
+  dictionary.synonyms["goes"] = {{"move", 12 * 1024}};
+  ESP.maxAllocHeap = 16 * 1024;
+  std::string fresh;
+  assert(dictionary.lookup("goes", fresh, headword, &result));
+  assert(fresh == "<h2>Goes</h2>GG" && result == Dictionary::LookupResult::Found);
 }
 '''
 
@@ -688,7 +741,7 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([str(path / "navigation")], check=True)
     (path / "lookup.cpp").write_text(lookup_harness)
     subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
-                    "-I", str(ROOT / "lib/Epub/Epub"), "-I", str(ROOT / "lib/Utf8"),
+                    "-I", str(ROOT / "lib/Epub/Epub"), "-I", str(ROOT / "lib/Memory"), "-I", str(ROOT / "lib/Utf8"),
                     str(path / "lookup.cpp"),
                     str(ROOT / "lib/Utf8/Utf8.cpp"), str(ROOT / "lib/Epub/Epub/CjkBreaks.cpp"),
                     str(ROOT / "lib/Epub/Epub/hyphenation/HyphenationCommon.cpp"),

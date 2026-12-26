@@ -27,6 +27,11 @@ constexpr const char* DICT_TMP_FILE = "/.crosspoint/dict.tmp";
 // request that would only just fit is refused rather than left to abort mid-read.
 constexpr uint32_t DEFINITION_HEAP_HEADROOM_BYTES = 8 * 1024;
 
+// Synonym entries listed after an index hit may not grow the text past this
+// size, above which the definition screen drops HTML formatting
+// (MAX_STYLED_HTML_BYTES).
+constexpr size_t SYNONYM_TEXT_LIMIT_BYTES = 16 * 1024;
+
 // Sampled-offset sidecar header, shared by the .qidx (over .idx) and .sidx
 // (over .syn) sidecars: magic, version, sample interval, sample count, the
 // source file size the sidecar was built from (staleness check), and the total
@@ -496,7 +501,7 @@ bool Dictionary::openSynonyms(LookupSession& session) {
   }
 
   // Unlike .qidx, whose absence only costs locate() a bounded-cost scan of an
-  // already-open file, an unusable .sidx would make every miss read the whole
+  // already-open file, an unusable .sidx would make every lookup read the whole
   // .syn a byte at a time under the storage mutex. Decline the synonym path
   // instead and release both handles; needsIndex() still reports .sidx stale, so
   // the next index pass rebuilds it.
@@ -904,6 +909,7 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
   DictEntryList& group = *entryList;
   group.clear();
   bool groupFromSynonyms = false;
+  size_t indexEntries = 0;  // leading entries of the group found in the .idx
   bool searchFailed = false;
   {
     LookupSession session;
@@ -917,17 +923,19 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
     bool idxReadError = false;
     locateAll(session, cleaned.c_str(), group, &idxReadError);
     searchFailed = idxReadError;
+    indexEntries = group.lowMemory() ? 0 : group.size();
     if (!group.empty() && !group.lowMemory()) matchedHeadwordOut = group.front().headword.get();
 
     // Dictionary-authored synonyms (alternate spellings, irregular forms) take
     // precedence over the English-only stemmer, and are language-agnostic.
-    if (group.empty() && !group.lowMemory() && hasSyn) {
+    // They are listed after an index hit too: "goes" is both a town and "go".
+    if (!group.lowMemory() && hasSyn) {
       bool synonymReadError = false;
       locateSynonyms(session, cleaned.c_str(), group, &synonymReadError);
       searchFailed = searchFailed || synonymReadError;
       // A synonym maps to other headwords, so the title bar shows the word the
       // reader looked up; the headword of each entry labels its definition.
-      if (!group.empty() && !group.lowMemory()) {
+      if (indexEntries == 0 && !group.empty() && !group.lowMemory()) {
         groupFromSynonyms = true;
         matchedHeadwordOut = cleaned;
       }
@@ -941,13 +949,13 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
         bool loweredReadError = false;
         locateAll(session, lowered.c_str(), group, &loweredReadError);
         searchFailed = searchFailed || loweredReadError;
-        if (!group.empty() && !group.lowMemory()) {
-          matchedHeadwordOut = group.front().headword.get();
-        } else if (group.empty() && !group.lowMemory() && hasSyn) {
+        indexEntries = group.lowMemory() ? 0 : group.size();
+        if (!group.empty() && !group.lowMemory()) matchedHeadwordOut = group.front().headword.get();
+        if (!group.lowMemory() && hasSyn) {
           bool synonymReadError = false;
           locateSynonyms(session, lowered.c_str(), group, &synonymReadError);
           searchFailed = searchFailed || synonymReadError;
-          if (!group.empty() && !group.lowMemory()) {
+          if (indexEntries == 0 && !group.empty() && !group.lowMemory()) {
             groupFromSynonyms = true;
             matchedHeadwordOut = lowered;
           }
@@ -970,7 +978,7 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
       }
     }
   }
-  if (group.lowMemory()) {
+  if (group.lowMemory() && indexEntries == 0) {
     setResult(LookupResult::LowMemory);
     return false;
   }
@@ -995,9 +1003,13 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
     constexpr char kHtmlLabelClose[] = "</h2>";
     constexpr char kPlainSeparator[] = "\n\n";
 
+    // Synonym entries after an index hit are optional: they are not reserved for,
+    // and one that cannot be added never fails the lookup.
+    const size_t requiredEntries = indexEntries > 0 ? indexEntries : group.size();
+
     // Reserve from raw sizes; actual decoded sizes decide admission below.
     size_t combinedSize = 0;
-    for (size_t i = 0; i < group.size(); i++) {
+    for (size_t i = 0; i < requiredEntries; i++) {
       const size_t definitionSize = std::min<uint32_t>(group.at(i).location.size, MAX_DEFINITION_BYTES);
       const size_t labelSize =
           htmlDefinitions ? sizeof(kHtmlLabelOpen) - 1 + TxtToHtml::escapedHtmlSize(group.at(i).headword.get()) +
@@ -1015,13 +1027,16 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
     definitionOut.clear();
     definitionOut.reserve(combinedSize);
     for (size_t i = 0; i < group.size(); i++) {
+      const bool optional = i >= requiredEntries;
+      // No index entry fits: show the first one alone, cut short, below.
+      if (optional && definitionOut.empty()) break;
       const size_t labelSize =
           htmlDefinitions ? sizeof(kHtmlLabelOpen) - 1 + TxtToHtml::escapedHtmlSize(group.at(i).headword.get()) +
                                 sizeof(kHtmlLabelClose) - 1
                           : (definitionOut.empty() ? 0 : sizeof(kPlainSeparator) - 1) +
                                 sizeof(DICTIONARY_PLAIN_HEADWORD_MARKER) + strlen(group.at(i).headword.get()) + 1;
       const size_t entrySize = labelSize + std::min<uint32_t>(group.at(i).location.size, MAX_DEFINITION_BYTES);
-      if (entrySize > MAX_DEFINITION_BYTES - definitionOut.size()) {
+      if (definitionOut.size() + entrySize > (optional ? SYNONYM_TEXT_LIMIT_BYTES : MAX_DEFINITION_BYTES)) {
         LOG_INF("DICT", "Definition does not fit; skipping entry");
         continue;
       }
@@ -1029,8 +1044,10 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
       const size_t requiredBytes = definitionOut.size() + entrySize;
       if (requiredBytes > definitionOut.capacity()) {
         const size_t allocationBytes = std::max(requiredBytes, 2 * definitionOut.capacity()) + 1;
+        if (optional && allocationBytes > SYNONYM_TEXT_LIMIT_BYTES + 1) continue;
         if (ESP.getMaxAllocHeap() < allocationBytes + DEFINITION_HEAP_HEADROOM_BYTES) {
           LOG_ERR("DICT", "Low heap for combined decoded definition");
+          if (optional) break;
           setResult(LookupResult::LowMemory);
           return false;
         }
@@ -1054,9 +1071,11 @@ bool Dictionary::lookup(const char* word, std::string& definitionOut, std::strin
       if (!readDefinition(group.at(i).location, definitionOut, &entryResult, true, &exceedsLimit)) {
         definitionOut.resize(previousSize);
         if (exceedsLimit || entryResult == LookupResult::NotFound) continue;
+        if (optional) break;
         setResult(entryResult);
         return false;
       }
+      if (optional && definitionOut.size() > SYNONYM_TEXT_LIMIT_BYTES) definitionOut.resize(previousSize);
     }
     if (!definitionOut.empty()) {
       setResult(LookupResult::Found);
